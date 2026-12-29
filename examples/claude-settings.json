@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "PreToolUse": [{
+      "matcher": "Bash|Write|Edit|MultiEdit",
+      "hooks": [{
+        "type": "command",
+        "command": "\"$HOME/.local/bin/prod-deploy-approve\" --hook",
+        "onFailure": "block"
+      }]
+    }]
+  }
+}

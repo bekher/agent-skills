@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Approve a list of GitHub Actions dispatches, or evaluate a Claude Code hook."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+CONFIG = Path.home() / ".config" / "agent-skills"
+GRANT = CONFIG / "approved-release.json"
+TOKEN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+
+
+def check(value, pattern=TOKEN):
+    if not isinstance(value, str) or not re.fullmatch(pattern, value) or ".." in value:
+        raise ValueError(f"Invalid release value {value!r}")
+    return value
+
+
+def commands(plan):
+    if not isinstance(plan, list) or not plan:
+        raise ValueError("Expected a nonempty array of release targets")
+    result = []
+    for entry in plan:
+        if not isinstance(entry, dict) or set(entry) != {
+            "repo",
+            "workflow",
+            "ref",
+            "inputs",
+        }:
+            raise ValueError("Each target requires repo, workflow, ref and inputs")
+        repo = check(entry["repo"], TOKEN + "/" + TOKEN)
+        workflow = check(entry["workflow"], TOKEN + r"\.ya?ml")
+        ref = check(entry["ref"], TOKEN + "(?:/" + TOKEN + ")*")
+        values = entry["inputs"]
+        if not isinstance(values, dict) or not values:
+            raise ValueError("Provide explicit workflow inputs")
+        args = [f"gh workflow run {workflow} --repo {repo} --ref {ref}"]
+        pinned = False
+        for key, value in sorted(values.items()):
+            check(key, r"[A-Za-z_][A-Za-z0-9_-]*")
+            check(value, TOKEN + "(?:/" + TOKEN + ")*")
+            pinned |= bool(re.fullmatch("[a-f0-9]{40}", value))
+            args.append(f"-f {key}={value}")
+        if not pinned:
+            raise ValueError(
+                "Include the full lowercase commit SHA as a workflow input"
+            )
+        result.append(" ".join(args))
+    if len(result) != len(set(result)):
+        raise ValueError("Duplicate release target")
+    return result
+
+
+def fingerprint(plan):
+    return hashlib.sha256("\n".join(commands(plan)).encode()).hexdigest()
+
+
+def save(data):
+    CONFIG.mkdir(mode=0o700, parents=True, exist_ok=True)
+    trusted(CONFIG, stat.S_ISDIR)
+    with tempfile.NamedTemporaryFile("w", dir=CONFIG, delete=False) as f:
+        json.dump(data, f)
+    os.replace(f.name, GRANT)
+
+
+def trusted(path, kind):
+    info = path.lstat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o022 or not kind(info.st_mode):
+        raise ValueError("Check ownership and permissions of " + str(path))
+
+
+def active():
+    try:
+        trusted(CONFIG, stat.S_ISDIR)
+        trusted(GRANT, stat.S_ISREG)
+        grant = json.loads(GRANT.read_text())
+        now = time.time()
+        if grant["start"] <= now < grant["end"] <= grant["start"] + 86400:
+            return grant["plan"], grant["end"]
+    except FileNotFoundError:
+        pass
+    return [], 0
+
+
+def decision(event):
+    tool, data = event["tool_name"], event["tool_input"]
+    if not isinstance(data, dict):
+        raise TypeError("Malformed tool input")
+    protected = ("prod-deploy-approve", "approved-release.json", ".config/agent-skills")
+    if tool != "Bash":
+        if any(x in str(data.get("file_path")) for x in protected):
+            return "deny", "Only the operator may change approval state or tooling"
+        return None
+    cmd = data["command"]
+    if not isinstance(cmd, str) or not cmd:
+        raise ValueError("Missing command")
+    if any(x in cmd for x in protected):
+        return "deny", "Approval and revocation are human actions"
+    dispatch = re.search(r"\bworkflow\s+run\b|/dispatches\b", cmd)
+    monitor = re.fullmatch(
+        r"gh run (view|watch) [1-9][0-9]* --repo (" + TOKEN + "/" + TOKEN + ")", cmd
+    )
+    if not dispatch and not monitor:
+        return None
+    plan, _ = active()
+    if plan and cmd in commands(plan):
+        return "allow", "Exact dispatch in active release"
+    if monitor:
+        if any(monitor[2] == target["repo"] for target in plan):
+            return "allow", "Read workflow status in approved repository"
+        return None
+    return (
+        "deny",
+        "Dispatch absent from the active release or command has extra shell syntax",
+    )
+
+
+def hook():
+    try:
+        answer = decision(json.load(sys.stdin))
+    except (ValueError, TypeError, KeyError, OSError, AttributeError):
+        answer = "deny", "Invalid hook input or unreadable approval"
+    if answer:
+        print(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": answer[0],
+                        "permissionDecisionReason": answer[1],
+                    }
+                }
+            )
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("minutes", type=int, nargs="?", default=120)
+    parser.add_argument("--plan", type=Path, default=CONFIG / "release.json")
+    parser.add_argument("--expect", help="require this preview digest before approving")
+    mode = parser.add_mutually_exclusive_group()
+    for flag in ("preview", "revoke", "status", "hook"):
+        mode.add_argument("--" + flag, action="store_true")
+    args = parser.parse_args()
+    if args.hook:
+        return hook()
+    if args.revoke:
+        GRANT.unlink(missing_ok=True)
+        print("Approval revoked.")
+        return
+    if args.status:
+        plan, end = active()
+        print("Active until " + time.ctime(end) if plan else "No active approval.")
+        if plan:
+            print(*commands(plan), sep="\n")
+        return
+    plan = json.loads(args.plan.read_text())
+    digest = fingerprint(plan)
+    if args.expect and digest != args.expect:
+        parser.error("Plan changed since preview")
+    print(*commands(plan), sep="\n")
+    print("Digest", digest)
+    if args.preview:
+        return
+    if not 1 <= args.minutes <= 1440:
+        parser.error("Duration must be 1 to 1440 minutes")
+    now = int(time.time())
+    save({"plan": plan, "start": now, "end": now + 60 * args.minutes})
+    print(
+        f"Approved for {args.minutes} minutes. Revoke with prod-deploy-approve --revoke"
+    )
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        sys.exit(str(error))

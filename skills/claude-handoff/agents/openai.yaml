@@ -1,0 +1,3 @@
+interface:
+  display_name: "Claude Handoff"
+  short_description: "Send a message to an existing Claude Code session"
